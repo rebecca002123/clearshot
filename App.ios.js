@@ -114,6 +114,7 @@ export default function App() {
   const [problem, setProblem] = useState('');
   const [facing, setFacing] = useState('back');
   const [torch, setTorch] = useState(false);
+  const [far, setFar] = useState(false);
   const [timer, setTimer] = useState(false);
   const [count, setCount] = useState(0);
   const [raw, setRaw] = useState(false);
@@ -157,25 +158,27 @@ export default function App() {
     for (const u of [shot.uri, shot.before]) FileSystem.deleteAsync(u, { idempotent: true }).catch(() => {});
   };
   const fail = ({ nativeEvent: { reason } }) => {
-    if (reason === 'shot') { setBusy((n) => Math.max(0, n - 1)); say("That shot didn't work. Try again."); } else setProblem(reason);
+    if (reason === 'skip') setBusy((n) => Math.max(0, n - 1));
+    else if (reason === 'shot') { setBusy((n) => Math.max(0, n - 1)); say("That shot didn't work. Try again."); } else setProblem(reason);
   };
 
   const tele = info.lenses.filter((l) => l > 1);
   const stops = [...new Set([info.minZoom, 1, 2, ...tele, 10, 30, 100])].filter((v) => v >= info.minZoom).sort((a, b) => a - b);
   const box = area && (area.width * 4 / 3 <= area.height ? { width: area.width, height: area.width * 4 / 3 } : { width: area.height * 0.75, height: area.height });
-  const status = toast || (raw ? 'Before clean-up' : busy ? 'Finishing photo' : state === 'shaky' ? 'Hold a little steadier' : state === 'clean' ? 'Clean' : 'Cleaning');
+  const status = toast || (raw ? 'Before clean-up' : busy ? (shown >= 6 ? 'Hold still, picking the sharpest' : 'Finishing photo') : state === 'shaky' ? 'Hold a little steadier' : state === 'clean' ? 'Clean' : 'Cleaning');
 
   return (
     <SafeAreaProvider><StatusBar style="light" /><SafeAreaView style={s.fill}>
       <View style={s.top}><Text style={s.title}>Clearshot</Text>
         {info.torch && <Btn title="Light" on={torch} onPress={() => setTorch(!torch)} />}
+        {facing === 'back' && <Btn title="Far" on={far} onPress={() => { setFar(!far); say(far ? 'Far mode off' : 'Far mode: for buildings and views'); }} />}
         <Btn title="Timer" on={timer} onPress={() => { setTimer(!timer); say(timer ? 'Timer off' : '3 second timer on'); }} />
-        <Btn title="Flip" onPress={() => { setTorch(false); setFacing(facing === 'back' ? 'front' : 'back'); }} />
+        <Btn title="Flip" onPress={() => { setTorch(false); setFar(false); setFacing(facing === 'back' ? 'front' : 'back'); }} />
       </View>
 
       <View style={s.stage} onLayout={(e) => setArea(e.nativeEvent.layout)}>
         {box && <View style={[s.frame, box]}>
-          <Camera ref={cam} style={StyleSheet.absoluteFill} facing={facing} torch={torch} raw={raw} active={front && !open}
+          <Camera ref={cam} style={StyleSheet.absoluteFill} facing={facing} torch={torch} distance={far} raw={raw} active={front && !open}
             onReady={({ nativeEvent }) => { setInfo(nativeEvent); setProblem(''); }}
             onZoom={({ nativeEvent }) => place(nativeEvent.zoom)}
             onStatus={({ nativeEvent }) => setState(nativeEvent.state)}
@@ -224,7 +227,7 @@ const s = StyleSheet.create({
   fill: { flex: 1, backgroundColor: BG },
   top: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, height: 50 },
   title: { color: INK, fontSize: 19, fontWeight: '700', flex: 1, paddingLeft: 4 },
-  btn: { minHeight: 40, paddingHorizontal: 12, borderRadius: 20, justifyContent: 'center' },
+  btn: { minHeight: 40, paddingHorizontal: 10, borderRadius: 20, justifyContent: 'center' },
   btnOn: { backgroundColor: INK },
   btnText: { color: INK, fontSize: 15, fontWeight: '600' },
   stage: { flex: 1, alignItems: 'center', justifyContent: 'center' },

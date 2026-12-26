@@ -31,6 +31,10 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
   private var wantsRunning = true
   private var facing = "back"
   private var torch = false
+  private var turnerStore: AnyObject?
+  private var sizeStore = CMVideoDimensions(width: 0, height: 0)
+  private var far = false
+  private var quick = true
 
   // Video queue
   private var cleaner: Cleaner?
@@ -44,11 +48,13 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
   private var raw = false
   private var count = 0
   private var shown = false
+  private var waiting: Date?
+  private var distance = false
 
   // Main thread
   private var pinchStart: CGFloat = 1
   private var shownZoom: CGFloat = 1
-  private var pending: [Int64: (zoom: CGFloat, digital: CGFloat)] = [:]
+  private var pending: [Int64: Burst] = [:]
   private let pendingLock = NSLock()
 
   public required init(appContext: AppContext? = nil) {
@@ -152,7 +158,8 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       let sizes = device.activeFormat.supportedMaxPhotoDimensions
       let fits = sizes.filter { Int($0.width) * Int($0.height) <= 26_000_000 }
       if let best = (fits.isEmpty ? sizes : fits).max(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) {
-        photoOutput.maxPhotoDimensions = best
+        sizeStore = best
+        photoOutput.maxPhotoDimensions = sizes.max(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) ?? best
       }
     }
 
@@ -182,8 +189,13 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
     }
     if wantsRunning && !session.isRunning { session.startRunning() }
     applyTorch()
+    applyFocusRange()
     let hasTorch = device.hasTorch
     DispatchQueue.main.async {
+      if #available(iOS 17.0, *) {
+        let made = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: self.preview)
+        self.sessionQueue.async { self.turnerStore = made }
+      }
       self.host.metal.colorspace = colors
       self.shownZoom = 1
       self.onReady(["minZoom": Double(steps.first ?? 1), "lenses": steps.map { Double($0) }, "torch": hasTorch])
@@ -207,6 +219,36 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       if !value && self.session.isRunning { self.session.stopRunning() }
       if value { self.videoQueue.async { self.cleaner?.reset() } }
     }
+  }
+
+  @available(iOS 17.0, *)
+  private var turner: AVCaptureDevice.RotationCoordinator? { turnerStore as? AVCaptureDevice.RotationCoordinator }
+  private var usualSize: CMVideoDimensions { sizeStore }
+
+  /// Distance mode: focus only on far things, and use faster shutter speeds to stop hand shake.
+  func setDistance(_ value: Bool) {
+    videoQueue.async { self.distance = value }
+    sessionQueue.async { self.far = value; self.quick = (self.input?.device.iso ?? 0) < 600; self.applyFocusRange() }
+  }
+
+  private func applyFocusRange() {
+    guard let d = input?.device, (try? d.lockForConfiguration()) != nil else { return }
+    if d.isAutoFocusRangeRestrictionSupported { d.autoFocusRangeRestriction = far ? .far : .none }
+    let format = d.activeFormat
+    if far && quick {
+      let wanted = CMTime(value: 1, timescale: 120)
+      d.activeMaxExposureDuration = CMTimeMaximum(format.minExposureDuration, CMTimeMinimum(format.maxExposureDuration, wanted))
+    } else {
+      d.activeMaxExposureDuration = .invalid
+    }
+    d.unlockForConfiguration()
+  }
+
+  /// In the dark a fast shutter only gives a black picture, so let it slow down again.
+  private func matchShutterToLight() {
+    guard far, let d = input?.device else { return }
+    let next = quick ? d.iso < 1200 : Double(d.iso) * d.exposureDuration.seconds * 120 < 500
+    if next != quick { quick = next; applyFocusRange() }
   }
 
   func setTorch(_ value: Bool) { sessionQueue.async { self.torch = value; self.applyTorch() } }
@@ -287,7 +329,9 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
         self.preview.connection?.isEnabled = false
       }
     }
+    if let limit = waiting, (cleaner?.shake ?? 0) < 0.012 || Date() >= limit { release() }
     count += 1
+    if distance && count % 40 == 0 { sessionQueue.async { self.matchShutterToLight() } }
     if count % 12 == 0, let c = cleaner {
       let goal = zoom >= 15 ? 28 : zoom >= 5 ? 14 : 4
       let state = zoom >= 5 && c.shake > 0.05 ? "shaky" : c.frames >= goal * 3 / 4 ? "clean" : "cleaning"
@@ -297,56 +341,99 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
 
   // MARK: Taking the photo
 
+  /// Zoomed in, waits up to 0.8s for the steadiest moment, then takes three and keeps the sharpest.
   func capture() {
-    DispatchQueue.main.async {
-      self.tick.impactOccurred()
-      UIView.animate(withDuration: 0.06, animations: { self.host.alpha = 0.15 }) { _ in UIView.animate(withDuration: 0.16) { self.host.alpha = 1 } }
-    }
+    DispatchQueue.main.async { self.tick.impactOccurred() }
     videoQueue.async {
-      let z = self.zoom, digital = self.zoom * self.base / self.hardware
-      // Always a real photo: video frames are smoothed by iOS and lose fine texture.
-      self.sessionQueue.async { self.takePhoto(zoom: z, digital: digital) }
+      guard self.waiting == nil else { self.fail("skip"); return }
+      self.waiting = Date().addingTimeInterval(self.zoom >= 6 && self.cleaner != nil ? 0.8 : 0)
+      if !self.shown { self.release() }
     }
   }
 
-  private func takePhoto(zoom: CGFloat, digital: CGFloat) {
+  private func release() {
+    waiting = nil
+    let z = zoom, digital = zoom * base / hardware, far = distance
+    let lens = lenses.last(where: { $0 <= z * 1.001 }) ?? 1
+    let full = far && z / lens < 1.4 && (camera?.iso ?? 999) < 250
+    DispatchQueue.main.async {
+      UIView.animate(withDuration: 0.06, animations: { self.host.alpha = 0.15 }) { _ in UIView.animate(withDuration: 0.16) { self.host.alpha = 1 } }
+    }
+    sessionQueue.async { self.takePhotos(Burst(zoom: z, digital: digital, distance: far, count: z >= 6 ? 3 : 1), full: full) }
+  }
+
+  private func takePhotos(_ burst: Burst, full: Bool) {
     guard session.isRunning, let link = photoOutput.connection(with: .video), link.isActive else { fail("shot"); return }
-    let settings = photoOutput.availablePhotoCodecTypes.contains(.hevc)
-      ? AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc]) : AVCapturePhotoSettings()
-    settings.photoQualityPrioritization = .quality
-    if #available(iOS 16.0, *) { settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions }
+    if #available(iOS 17.0, *), let angle = turner?.videoRotationAngleForHorizonLevelCapture, link.isVideoRotationAngleSupported(angle) {
+      link.videoRotationAngle = angle
+    }
+    for _ in 0..<burst.count {
+      let settings = photoOutput.availablePhotoCodecTypes.contains(.hevc)
+        ? AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc]) : AVCapturePhotoSettings()
+      settings.photoQualityPrioritization = .quality
+      if #available(iOS 16.0, *) { settings.maxPhotoDimensions = full ? photoOutput.maxPhotoDimensions : usualSize }
+      pendingLock.lock()
+      pending[settings.uniqueID] = burst
+      pendingLock.unlock()
+      photoOutput.capturePhoto(with: settings, delegate: self)
+    }
+  }
+
+  public func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolved: AVCaptureResolvedPhotoSettings, error: Error?) {
     pendingLock.lock()
-    pending[settings.uniqueID] = (zoom, digital)
+    let burst = pending.removeValue(forKey: resolved.uniqueID)
     pendingLock.unlock()
-    photoOutput.capturePhoto(with: settings, delegate: self)
+    guard let b = burst else { return }
+    Polish.queue.async {
+      b.done += 1
+      if b.done == b.count { self.develop(b) }
+    }
   }
 
   public func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
     pendingLock.lock()
-    let info = pending.removeValue(forKey: photo.resolvedSettings.uniqueID)
+    let burst = pending[photo.resolvedSettings.uniqueID]
     pendingLock.unlock()
-    guard error == nil, let info = info, let data = photo.fileDataRepresentation() else { fail("shot"); return }
+    guard error == nil, let b = burst, let data = photo.fileDataRepresentation() else { return }
     Polish.queue.async {
-      guard var image = CIImage(data: data, options: [.applyOrientationProperty: true]) else { self.fail("shot"); return }
+      autoreleasepool {
+        guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return }
+        let score = b.count > 1 ? Polish.crispness(image) : 1
+        if score > b.score { b.score = score; b.best = data }
+      }
+    }
+  }
+
+  private func develop(_ burst: Burst) {
+    autoreleasepool {
+      guard let data = burst.best, var image = CIImage(data: data, options: [.applyOrientationProperty: true]) else { fail("shot"); return }
+      burst.best = nil
       let colors = image.colorSpace
       var details = image.properties
       details[kCGImagePropertyOrientation as String] = 1
-      if info.digital > 1.01 {
-        let e = image.extent, w = (e.width / info.digital).rounded(), h = (e.height / info.digital).rounded()
+      if burst.digital > 1.01 {
+        let e = image.extent, w = (e.width / burst.digital).rounded(), h = (e.height / burst.digital).rounded()
         let box = CGRect(x: (e.midX - w / 2).rounded(), y: (e.midY - h / 2).rounded(), width: w, height: h)
         image = image.cropped(to: box).transformed(by: CGAffineTransform(translationX: -box.minX, y: -box.minY))
       }
       let exif = details[kCGImagePropertyExifDictionary as String] as? [String: Any]
       let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? 100
-      let clean = Polish.clean(image, iso: iso, amount: 0.5, zoom: Double(info.zoom)).settingProperties(details)
-      self.finish(clean: clean, before: image, zoom: info.zoom, space: colors)
+      let clean = Polish.clean(image, iso: iso, amount: burst.distance ? 0.7 : 0.5, zoom: Double(burst.zoom), distance: burst.distance).settingProperties(details)
+      do {
+        let result = try Polish.write(clean: clean, before: image, zoom: Double(burst.zoom), space: colors)
+        DispatchQueue.main.async { self.onPhoto(result) }
+      } catch { fail("shot") }
     }
   }
+}
 
-  private func finish(clean: CIImage, before: CIImage, zoom: CGFloat, space: CGColorSpace?) {
-    do {
-      let result = try Polish.write(clean: clean, before: before, zoom: Double(zoom), space: space)
-      DispatchQueue.main.async { self.onPhoto(result) }
-    } catch { fail("shot") }
+/// One press of the shutter. Only touched on the polish queue once shooting starts.
+final class Burst {
+  let zoom: CGFloat, digital: CGFloat, distance: Bool, count: Int
+  var done = 0
+  var score = 0.0
+  var best: Data?
+  init(zoom: CGFloat, digital: CGFloat, distance: Bool, count: Int) {
+    self.zoom = zoom; self.digital = digital; self.distance = distance; self.count = count
   }
 }
