@@ -2,7 +2,7 @@
   "expo": {
     "name": "Clearshot",
     "slug": "clearshot",
-    "version": "1.0.0",
+    "version": "2.0.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "icon": "./assets/icon.png",
@@ -43,6 +43,14 @@
           "granularPermissions": [
             "photo"
           ]
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Clearshot opens photos you choose so it can clean them.",
+          "cameraPermission": "Clearshot uses the camera to show and take your photos.",
+          "microphonePermission": false
         }
       ]
     ],
