@@ -31,7 +31,7 @@ static float sharpLuma(texture2d<float> t, float2 uv, float2 size) {
 }
 
 // u0: crop centre, crop size   u1: scene motion, previous centre
-// u2: previous size, max frames, fresh   u3: source size, 709 flag, unused
+// u2: previous size, max frames, fresh   u3: source size, 709 flag, motion tolerance
 fragment float4 cs_stack(V in [[stage_in]], texture2d<float> Y [[texture(0)]], texture2d<float> C [[texture(1)]],
                          texture2d<float> H [[texture(2)]], constant float4 *u [[buffer(0)]]) {
   float2 s = u[0].xy + (in.uv - 0.5) * u[0].zw, size = u[3].xy;
@@ -45,16 +45,17 @@ fragment float4 cs_stack(V in [[stage_in]], texture2d<float> Y [[texture(0)]], t
                + Y.sample(lin, s + float2(0, e.y)).r + Y.sample(lin, s - float2(0, e.y)).r) * 0.2;
   float d = abs(m - dot(h.rgb, LUMA));
   float n = min(h.a * 32.0 + 1.0, u[2].z);
-  n = max(1.0, mix(n, 1.0, smoothstep(0.035, 0.12, d)));
+  n = max(1.0, mix(n, 1.0, smoothstep(0.035 * u[3].w, 0.12 * u[3].w, d)));
   return float4(mix(h.rgb, c, 1.0 / n), n / 32.0);
 }
 
-// u0: radius, noise amount, sharpen, saturation   u1: black, white, gamma, unused
+// u0: radius, noise amount, sharpen, saturation   u1: black, white, gamma, green view
 fragment float4 cs_finish(V in [[stage_in]], texture2d<float> T [[texture(0)]], constant float4 *u [[buffer(0)]]) {
   float2 px = 1.0 / float2(T.get_width(), T.get_height());
   float4 c0 = T.sample(lin, in.uv);
   float3 c = c0.rgb;
-  float sg = u[0].y * (0.012 + 0.06 / sqrt(max(c0.a * 32.0, 1.0)));
+  float range = max(u[1].y - u[1].x, 0.02), gain = clamp(range * 1.5, 0.12, 1.0);
+  float sg = gain * u[0].y * (0.012 + 0.06 / sqrt(max(c0.a * 32.0, 1.0)));
   float3 keep = c, wide = c; float kw = 1.0, ww = 1.0;
   for (int i = 1; i <= 14; i++) {
     float r = sqrt(float(i) / 14.0) * u[0].x, a = float(i) * 2.39996;
@@ -65,15 +66,37 @@ fragment float4 cs_finish(V in [[stage_in]], texture2d<float> T [[texture(0)]], 
   }
   keep /= kw; wide /= ww;
   float d = dot(keep - wide, LUMA);
-  d = sign(d) * max(abs(d) - 0.003, 0.0);
-  float3 o = keep + clamp(d * u[0].z, -0.09, 0.09);
-  o = saturate((o - u[1].x) / (u[1].y - u[1].x));
+  d = sign(d) * max(abs(d) - 0.003 * gain, 0.0);
+  float3 o = keep + clamp(d * u[0].z, -0.09 * gain, 0.09 * gain);
+  o = saturate((o - u[1].x) / range);
   o = pow(o, float3(u[1].z));
   float y = dot(o, LUMA);
+  if (u[1].w > 0.5) return float4(saturate(float3(0.10, 1.0, 0.28) * y + float3(0.55, 0.0, 0.45) * smoothstep(0.7, 1.0, y)), 1.0);
   return float4(saturate(mix(float3(y), o, u[0].w)), 1.0);
 }
 
 fragment float4 cs_raw(V in [[stage_in]], texture2d<float> Y [[texture(0)]], texture2d<float> C [[texture(1)]], constant float4 *u [[buffer(0)]]) {
   float2 s = u[0].xy + (in.uv - 0.5) * u[0].zw;
   return float4(toRGB(Y.sample(lin, s).r, C.sample(lin, s).rg, u[3].z), 1.0);
+}
+
+// Depth from LiDAR, lit from the side so shapes read as solid. u0: zoom, landscape sensor flag
+static float metres(texture2d<float> D, float2 uv, float turned) {
+  float2 s = turned > 0.5 ? float2(uv.y, 1.0 - uv.x) : uv;
+  float v = D.sample(lin, s).r;
+  return isfinite(v) && v > 0.02 ? min(v, 8.0) : 8.0;
+}
+fragment float4 cs_depth(V in [[stage_in]], texture2d<float> D [[texture(0)]], constant float4 *u [[buffer(0)]]) {
+  float2 uv = (in.uv - 0.5) / u[0].x + 0.5, e = float2(0.006, 0.0045);
+  float c = metres(D, uv, u[0].y), l = metres(D, uv - float2(e.x, 0), u[0].y), r = metres(D, uv + float2(e.x, 0), u[0].y);
+  float a = metres(D, uv - float2(0, e.y), u[0].y), b = metres(D, uv + float2(0, e.y), u[0].y);
+  float z = (c * 2.0 + l + r + a + b) / 6.0;
+  float3 n = normalize(float3((l - r) / z, (a - b) / z, 0.05));
+  float lit = 0.3 + 0.7 * saturate(dot(n, normalize(float3(-0.5, -0.6, 0.75))));
+  float edge = smoothstep(0.06, 0.25, (abs(l - r) + abs(a - b)) / z);
+  float t = saturate(log2(max(z, 0.25) * 4.0) / 5.0);
+  float3 near = float3(1.0, 0.86, 0.55), mid = float3(0.95, 0.25, 0.38), far = float3(0.10, 0.12, 0.42);
+  float3 o = t < 0.5 ? mix(near, mid, t * 2.0) : mix(mid, far, t * 2.0 - 1.0);
+  o = o * lit * (1.0 - 0.6 * edge);
+  return float4(z > 7.5 ? float3(0.02) : o, 1.0);
 }

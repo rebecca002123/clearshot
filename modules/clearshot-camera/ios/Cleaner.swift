@@ -14,6 +14,12 @@ final class Cleaner {
   private let stackPipe: MTLRenderPipelineState
   private let finishPipe: MTLRenderPipelineState
   private let rawPipe: MTLRenderPipelineState
+  private let depthPipe: MTLRenderPipelineState
+  private typealias Pass = (pipe: MTLRenderPipelineState, textures: [MTLTexture], values: [SIMD4<Float>])
+  private var lastView: Pass?
+  private var lastRaw: Pass?
+  private var held: [Any] = []
+  private var night = 0
   private let inflight = DispatchSemaphore(value: 2)
   private weak var layer: CAMetalLayer?
 
@@ -42,10 +48,10 @@ final class Cleaner {
       d.colorAttachments[0].pixelFormat = format
       return try? device.makeRenderPipelineState(descriptor: d)
     }
-    guard let a = pipe("cs_stack", .rgba16Float), let b = pipe("cs_finish", .bgra8Unorm), let c = pipe("cs_raw", .bgra8Unorm) else { return nil }
+    guard let a = pipe("cs_stack", .rgba16Float), let b = pipe("cs_finish", .bgra8Unorm), let c = pipe("cs_raw", .bgra8Unorm), let e = pipe("cs_depth", .bgra8Unorm) else { return nil }
     self.device = device
     self.commands = commands
-    stackPipe = a; finishPipe = b; rawPipe = c
+    stackPipe = a; finishPipe = b; rawPipe = c; depthPipe = e
     self.layer = layer
     layer.device = device
     layer.pixelFormat = .bgra8Unorm
@@ -63,6 +69,9 @@ final class Cleaner {
   }
 
   func reset() {
+    lastView = nil
+    lastRaw = nil
+    held = []
     previousCrop = nil
     previousGray = []
     offset = SIMD2<Float>(0, 0)
@@ -148,7 +157,7 @@ final class Cleaner {
     }
     average /= Float(k * k)
     let centre = r * k + r
-    if cost[best] > average * 0.8 || average < 700 { return SIMD2<Float>(0, 0) }
+    if cost[best] > average * 0.8 || average < (night > 0 ? 90 : 700) { return SIMD2<Float>(0, 0) }
     if cost[centre] <= cost[best] * 1.02 { best = centre }
     let bx = best % k, by = best / k
     func sub(_ a: Float, _ b: Float, _ c: Float) -> Float {
@@ -169,6 +178,16 @@ final class Cleaner {
     }
     let lo = min(point(0.01), 0.08) * 0.8
     let hi = max(min(1, point(0.995) * 1.05), 0.75)
+    if night > 0 {
+      // Stretch whatever light there is across the whole range.
+      let black = min(point(0.01) * 0.85, 0.08), white = max(black + 0.03, min(1, point(0.997) * 1.1))
+      let middle = max(0.03, min(0.95, (mean / 255 - black) / (white - black)))
+      let k: Float = frames < 2 ? 1 : 0.12
+      look.lo += (black - look.lo) * k
+      look.hi += (white - look.hi) * k
+      look.gamma += (max(0.45, min(1.1, log(Float(0.4)) / log(middle))) - look.gamma) * k
+      return
+    }
     let m = max(0.05, min(0.95, (mean / 255 - lo) / (hi - lo)))
     let gamma = max(0.8, min(1.04, log(Float(0.42)) / log(m)))
     let k: Float = frames < 2 ? 1 : 0.08
@@ -191,7 +210,8 @@ final class Cleaner {
   }
 
   /// hardware: the lens zoom of this frame. digital: extra enlargement done here. detail: output pixels per real pixel.
-  func process(_ buffer: CVPixelBuffer, hardware: CGFloat, digital: CGFloat, zoom: CGFloat, detail: Float, iso: Float, raw: Bool) -> Bool {
+  func process(_ buffer: CVPixelBuffer, hardware: CGFloat, digital: CGFloat, zoom: CGFloat, detail: Float, iso: Float, raw: Bool, night mode: Int) -> Bool {
+    if mode != night { night = mode; reset() }
     let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
     let limit = min(1, 1440 / Float(min(w, h)))
     let tw = Int(Float(w) * limit), th = Int(Float(h) * limit)
@@ -210,12 +230,12 @@ final class Cleaner {
     offset.y = max(-room, min(room, offset.y))
     let centre = SIMD2<Float>(0.5, 0.5) + offset
     let last = previousCrop
-    let depth: Float = zoom >= 15 ? 28 : zoom >= 5 ? 14 : zoom >= 2 ? 6 : 4
+    let depth: Float = night > 0 ? 32 : zoom >= 15 ? 28 : zoom >= 5 ? 14 : zoom >= 2 ? 6 : 4
     let is709 = (CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String) == (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String)
     let oc = last?.c ?? centre, oz = last?.z ?? size
     let values: [SIMD4<Float>] = [
       SIMD4<Float>(centre.x, centre.y, size.x, size.y), SIMD4<Float>(moved.x, moved.y, oc.x, oc.y),
-      SIMD4<Float>(oz.x, oz.y, depth, last == nil ? 1 : 0), SIMD4<Float>(Float(w), Float(h), is709 ? 1 : 0, 0)]
+      SIMD4<Float>(oz.x, oz.y, depth, last == nil ? 1 : 0), SIMD4<Float>(Float(w), Float(h), is709 ? 1 : 0, night > 0 ? 0.5 : 1)]
     let next = 1 - current
     draw(command, stackPipe, to: history[next], [y, c, history[current]], values)
     current = next
@@ -224,7 +244,11 @@ final class Cleaner {
 
     let noise = max(0.12, min(1, log2(max(iso, 50) / 50) / 6))
     let far = Float(min(1, max(0, (zoom - 5) / 25)))
-    let finish = [SIMD4<Float>(max(1.3, min(3.5, detail * 1.2)), 0.12 + noise * 0.3, 0.6 + far * 0.5, 1.06), SIMD4<Float>(look.lo, look.hi, look.gamma, 0)]
+    let finish = night > 0 ? [SIMD4<Float>(max(3, min(5, detail * 1.6)), 1.1, 0.7, 0.8), SIMD4<Float>(look.lo, look.hi, look.gamma, night == 2 ? 1 : 0)] : [SIMD4<Float>(max(1.3, min(3.5, detail * 1.2)), 0.12 + noise * 0.3, 0.6 + far * 0.5, 1.06), SIMD4<Float>(look.lo, look.hi, look.gamma, 0)]
+
+    lastView = (finishPipe, [history[current]], finish)
+    lastRaw = (rawPipe, [y, c], values)
+    held = [ly, lc, buffer]
 
     let gate = inflight
     command.addCompletedHandler { _ in withExtendedLifetime((ly, lc, buffer)) { _ = gate.signal() } }
@@ -233,5 +257,47 @@ final class Cleaner {
     command.present(drawable)
     command.commit()
     return true
+  }
+
+  /// LiDAR view. Works with no light at all.
+  func show(depth buffer: CVPixelBuffer, zoom: CGFloat) -> Bool {
+    if width != 1080 || height != 1440 { allocate(1080, 1440) }
+    guard inflight.wait(timeout: .now()) == .success else { return false }
+    guard let link = texture(buffer, 0, .r16Float), let t = CVMetalTextureGetTexture(link), let command = commands.makeCommandBuffer() else { inflight.signal(); return false }
+    let turned: Float = CVPixelBufferGetWidth(buffer) > CVPixelBufferGetHeight(buffer) ? 1 : 0
+    let values = [SIMD4<Float>(Float(max(1, zoom)), turned, 0, 0)]
+    lastView = (depthPipe, [t], values)
+    lastRaw = nil
+    held = [link, buffer]
+    let gate = inflight
+    command.addCompletedHandler { _ in withExtendedLifetime((link, buffer)) { _ = gate.signal() } }
+    guard let drawable = layer?.nextDrawable() else { command.commit(); return false }
+    draw(command, depthPipe, to: drawable.texture, [t], values)
+    command.present(drawable)
+    command.commit()
+    return true
+  }
+
+  /// The view exactly as shown, plus the untouched frame when there is one.
+  func snapshot(space: CGColorSpace) -> (view: CGImage, before: CGImage)? {
+    guard let view = lastView, let a = picture(view, space) else { return nil }
+    return (a, lastRaw.flatMap { picture($0, space) } ?? a)
+  }
+
+  private func picture(_ pass: Pass, _ space: CGColorSpace) -> CGImage? {
+    let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+    d.usage = [.renderTarget, .shaderRead]
+    d.storageMode = .shared
+    guard let t = device.makeTexture(descriptor: d), let command = commands.makeCommandBuffer() else { return nil }
+    draw(command, pass.pipe, to: t, pass.textures, pass.values)
+    command.commit()
+    command.waitUntilCompleted()
+    let row = t.width * 4
+    var data = Data(count: row * t.height)
+    data.withUnsafeMutableBytes { t.getBytes($0.baseAddress!, bytesPerRow: row, from: MTLRegionMake2D(0, 0, t.width, t.height), mipmapLevel: 0) }
+    guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+    let info = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+    return CGImage(width: t.width, height: t.height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: space,
+                   bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
   }
 }

@@ -26,6 +26,7 @@ public class ClearshotCameraModule: Module {
       Prop("torch") { (view: ClearshotCameraView, value: Bool) in view.setTorch(value) }
       Prop("raw") { (view: ClearshotCameraView, value: Bool) in view.setRaw(value) }
       Prop("distance") { (view: ClearshotCameraView, value: Bool) in view.setDistance(value) }
+      Prop("night") { (view: ClearshotCameraView, value: String) in view.setNight(value) }
       Prop("active") { (view: ClearshotCameraView, value: Bool) in view.setActive(value) }
       AsyncFunction("setZoom") { (view: ClearshotCameraView, value: Double, smooth: Bool) in view.setZoom(CGFloat(value), smooth: smooth) }
       AsyncFunction("capture") { (view: ClearshotCameraView) in view.capture() }

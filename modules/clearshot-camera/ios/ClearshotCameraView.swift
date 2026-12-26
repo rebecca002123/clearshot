@@ -8,7 +8,7 @@ final class MetalHost: UIView {
   var metal: CAMetalLayer { layer as! CAMetalLayer }
 }
 
-public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDelegate, AVCapturePhotoCaptureDelegate {
+public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDelegate, AVCapturePhotoCaptureDelegate, AVCaptureDepthDataOutputDelegate {
   let onReady = EventDispatcher()
   let onZoom = EventDispatcher()
   let onStatus = EventDispatcher()
@@ -20,6 +20,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
   private let videoQueue = DispatchQueue(label: "clearshot.video", qos: .userInteractive)
   private let photoOutput = AVCapturePhotoOutput()
   private let videoOutput = AVCaptureVideoDataOutput()
+  private let depthOutput = AVCaptureDepthDataOutput()
   private let host = MetalHost()
   private let preview = AVCaptureVideoPreviewLayer()
   private let ring = UIView(frame: CGRect(x: 0, y: 0, width: 76, height: 76))
@@ -35,6 +36,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
   private var sizeStore = CMVideoDimensions(width: 0, height: 0)
   private var far = false
   private var quick = true
+  private var night = "off"
 
   // Video queue
   private var cleaner: Cleaner?
@@ -50,6 +52,8 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
   private var shown = false
   private var waiting: Date?
   private var distance = false
+  private var nightLook = 0
+  private var space = CGColorSpace(name: CGColorSpace.sRGB)!
 
   // Main thread
   private var pinchStart: CGFloat = 1
@@ -115,6 +119,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
   // MARK: Session
 
   private func pick() -> AVCaptureDevice? {
+    if night == "lidar", let d = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) { return d }
     if facing == "front" { return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front) }
     for type in [AVCaptureDevice.DeviceType.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera] {
       if let d = AVCaptureDevice.default(type, for: .video, position: .back) { return d }
@@ -145,6 +150,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
       configured = true
     }
+    linkDepth()
     photoOutput.maxPhotoQualityPrioritization = .quality
     upright(videoOutput.connection(with: .video))
     upright(photoOutput.connection(with: .video))
@@ -173,7 +179,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
       if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
       if device.isSmoothAutoFocusSupported { device.isSmoothAutoFocusEnabled = false }
-      if device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= 60 && $0.minFrameRate <= 30 }) {
+      if night != "lidar", device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= 60 && $0.minFrameRate <= 30 }) {
         device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 60)
       }
       device.unlockForConfiguration()
@@ -185,8 +191,11 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       self.lenses = steps
       self.maxHardware = limit
       self.zoom = 1; self.target = 1; self.hardware = unit
+      self.space = colors
+      self.waiting = nil
       self.cleaner?.reset()
     }
+    if night == "lidar" { chooseDepth(device) }
     if wantsRunning && !session.isRunning { session.startRunning() }
     applyTorch()
     applyFocusRange()
@@ -198,7 +207,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       }
       self.host.metal.colorspace = colors
       self.shownZoom = 1
-      self.onReady(["minZoom": Double(steps.first ?? 1), "lenses": steps.map { Double($0) }, "torch": hasTorch])
+      self.onReady(["minZoom": Double(steps.first ?? 1), "lenses": steps.map { Double($0) }, "torch": hasTorch, "lidar": AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) != nil])
       self.onZoom(["zoom": 1.0])
     }
   }
@@ -231,22 +240,89 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
     sessionQueue.async { self.far = value; self.quick = (self.input?.device.iso ?? 0) < 600; self.applyFocusRange() }
   }
 
+  /// "off", "colour", "green" or "lidar".
+  func setNight(_ value: String) {
+    sessionQueue.async {
+      guard value != self.night else { return }
+      let swap = (value == "lidar") != (self.night == "lidar")
+      self.night = value
+      let look = value == "colour" ? 1 : value == "green" ? 2 : value == "lidar" ? 3 : 0
+      self.videoQueue.async { self.nightLook = look }
+      guard self.configured else { return }
+      if swap { self.configure() } else { self.applyFocusRange() }
+    }
+  }
+
   private func applyFocusRange() {
     guard let d = input?.device, (try? d.lockForConfiguration()) != nil else { return }
+    defer { d.unlockForConfiguration() }
     if d.isAutoFocusRangeRestrictionSupported { d.autoFocusRangeRestriction = far ? .far : .none }
-    let format = d.activeFormat
+    if night == "lidar" { return }
+    let format = d.activeFormat, ranges = format.videoSupportedFrameRateRanges
+    if d.isLowLightBoostSupported { d.automaticallyEnablesLowLightBoostWhenAvailable = night != "off" }
+    if night != "off", let slowest = ranges.map({ $0.maxFrameDuration }).max(by: { CMTimeCompare($0, $1) < 0 }) {
+      // Up to a sixth of a second of light in each frame, only when it's dark enough to need it.
+      let frame = CMTimeMinimum(slowest, CMTime(value: 1, timescale: 6))
+      d.activeVideoMaxFrameDuration = frame
+      if ranges.contains(where: { $0.maxFrameRate >= 30 }) { d.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30) }
+      d.activeMaxExposureDuration = CMTimeMaximum(format.minExposureDuration, CMTimeMinimum(format.maxExposureDuration, frame))
+      d.setExposureTargetBias(min(d.maxExposureTargetBias, 1.5), completionHandler: nil)
+      return
+    }
+    d.activeVideoMaxFrameDuration = .invalid
+    d.activeVideoMinFrameDuration = ranges.contains(where: { $0.maxFrameRate >= 60 && $0.minFrameRate <= 30 }) ? CMTime(value: 1, timescale: 60) : .invalid
+    d.setExposureTargetBias(0, completionHandler: nil)
     if far && quick {
-      let wanted = CMTime(value: 1, timescale: 120)
-      d.activeMaxExposureDuration = CMTimeMaximum(format.minExposureDuration, CMTimeMinimum(format.maxExposureDuration, wanted))
+      d.activeMaxExposureDuration = CMTimeMaximum(format.minExposureDuration, CMTimeMinimum(format.maxExposureDuration, CMTime(value: 1, timescale: 120)))
     } else {
       d.activeMaxExposureDuration = .invalid
     }
-    d.unlockForConfiguration()
+  }
+
+  // MARK: LiDAR
+
+  /// Adds or removes the depth stream to match the current mode. Called while the session is being configured.
+  private func linkDepth() {
+    if night == "lidar" {
+      depthOutput.isFilteringEnabled = true
+      depthOutput.alwaysDiscardsLateDepthData = true
+      depthOutput.setDelegate(self, callbackQueue: videoQueue)
+      if !session.outputs.contains(depthOutput), session.canAddOutput(depthOutput) { session.addOutput(depthOutput) }
+    } else if session.outputs.contains(depthOutput) {
+      session.removeOutput(depthOutput)
+    }
+  }
+
+  private func chooseDepth(_ device: AVCaptureDevice) {
+    let half = device.activeFormat.supportedDepthDataFormats.filter { CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_DepthFloat16 }
+    let best = half.max { CMVideoFormatDescriptionGetDimensions($0.formatDescription).width < CMVideoFormatDescriptionGetDimensions($1.formatDescription).width }
+    guard let format = best, (try? device.lockForConfiguration()) != nil else { return }
+    device.activeDepthDataFormat = format
+    device.unlockForConfiguration()
+  }
+
+  public func depthDataOutput(_ output: AVCaptureDepthDataOutput, didOutput depth: AVDepthData, timestamp: CMTime, connection: AVCaptureConnection) {
+    guard nightLook == 3 else { return }
+    zoom = abs(log(target / zoom)) < 0.003 ? target : zoom * pow(target / zoom, 0.3)
+    let map = depth.converting(toDepthDataType: kCVPixelFormatType_DepthFloat16).depthDataMap
+    if cleaner?.show(depth: map, zoom: min(6, zoom)) == true { reveal() }
+    if waiting != nil { release() }
+    count += 1
+    if count % 12 == 0 { DispatchQueue.main.async { self.onStatus(["state": "lidar"]) } }
+  }
+
+  private func reveal() {
+    guard !shown else { return }
+    shown = true
+    DispatchQueue.main.async {
+      self.host.isHidden = false
+      self.preview.connection?.isEnabled = false
+    }
   }
 
   /// In the dark a fast shutter only gives a black picture, so let it slow down again.
   private func matchShutterToLight() {
-    guard far, let d = input?.device else { return }
+    guard far, night == "off", let d = input?.device else { return }
     let next = quick ? d.iso < 1200 : Double(d.iso) * d.exposureDuration.seconds * 120 < 500
     if next != quick { quick = next; applyFocusRange() }
   }
@@ -316,24 +392,18 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
   }
 
   public func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
-    guard let buffer = CMSampleBufferGetImageBuffer(sample), let d = camera else { return }
+    guard let buffer = CMSampleBufferGetImageBuffer(sample), let d = camera, nightLook != 3 else { return }
     applyZoom()
     let lens = lenses.last(where: { $0 <= zoom * 1.001 }) ?? 1
     let real = 3024 / max(1, zoom / lens)
     let detail = Float(max(1, CGFloat(min(CVPixelBufferGetWidth(buffer), 1440)) / real))
-    let drawn = cleaner?.process(buffer, hardware: hardware, digital: zoom * base / hardware, zoom: zoom, detail: detail, iso: d.iso, raw: raw) ?? false
-    if drawn && !shown {
-      shown = true
-      DispatchQueue.main.async {
-        self.host.isHidden = false
-        self.preview.connection?.isEnabled = false
-      }
-    }
-    if let limit = waiting, (cleaner?.shake ?? 0) < 0.012 || Date() >= limit { release() }
+    let drawn = cleaner?.process(buffer, hardware: hardware, digital: zoom * base / hardware, zoom: zoom, detail: detail, iso: d.iso, raw: raw, night: nightLook) ?? false
+    if drawn { reveal() }
+    if let limit = waiting, Date() >= limit || ((cleaner?.shake ?? 0) < 0.012 && (nightLook == 0 || (cleaner?.frames ?? 0) >= 24)) { release() }
     count += 1
     if distance && count % 40 == 0 { sessionQueue.async { self.matchShutterToLight() } }
     if count % 12 == 0, let c = cleaner {
-      let goal = zoom >= 15 ? 28 : zoom >= 5 ? 14 : 4
+      let goal = nightLook > 0 ? 32 : zoom >= 15 ? 28 : zoom >= 5 ? 14 : 4
       let state = zoom >= 5 && c.shake > 0.05 ? "shaky" : c.frames >= goal * 3 / 4 ? "clean" : "cleaning"
       DispatchQueue.main.async { self.onStatus(["state": state]) }
     }
@@ -346,7 +416,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
     DispatchQueue.main.async { self.tick.impactOccurred() }
     videoQueue.async {
       guard self.waiting == nil else { self.fail("skip"); return }
-      self.waiting = Date().addingTimeInterval(self.zoom >= 6 && self.cleaner != nil ? 0.8 : 0)
+      self.waiting = Date().addingTimeInterval(self.nightLook > 0 ? 2.5 : self.zoom >= 6 && self.cleaner != nil ? 0.8 : 0)
       if !self.shown { self.release() }
     }
   }
@@ -358,6 +428,17 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
     let full = far && z / lens < 1.4 && (camera?.iso ?? 999) < 250
     DispatchQueue.main.async {
       UIView.animate(withDuration: 0.06, animations: { self.host.alpha = 0.15 }) { _ in UIView.animate(withDuration: 0.16) { self.host.alpha = 1 } }
+    }
+    // In the dark, the blended view has gathered far more light than one photo can.
+    if nightLook > 0, let c = cleaner, let shot = c.snapshot(space: space) {
+      let colors = space
+      Polish.queue.async {
+        do {
+          let result = try Polish.write(clean: CIImage(cgImage: shot.view), before: CIImage(cgImage: shot.before), zoom: Double(z), space: colors)
+          DispatchQueue.main.async { self.onPhoto(result) }
+        } catch { self.fail("shot") }
+      }
+      return
     }
     sessionQueue.async { self.takePhotos(Burst(zoom: z, digital: digital, distance: far, count: z >= 6 ? 3 : 1), full: full) }
   }

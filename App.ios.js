@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert, Animated, AppState, FlatList, Image, Linking, Modal,
   PanResponder, Pressable, Share, StyleSheet, Text, View, useWindowDimensions,
@@ -13,7 +13,9 @@ import * as MediaLibrary from 'expo-media-library';
 const Camera = requireNativeView('ClearshotCamera');
 const Native = requireNativeModule('ClearshotCamera');
 
-const BG = '#161315', INK = '#f7f2ef', DIM = '#b9aeb0', LINE = '#3b3337', HOT = '#ff5470';
+const DAY = { BG: '#161315', INK: '#f7f2ef', DIM: '#b9aeb0', LINE: '#3b3337', HOT: '#ff5470', CHIP: '#161315bb' };
+// Black and deep red: keeps your eyes used to the dark.
+const DARK = { BG: '#000000', INK: '#c8382f', DIM: '#8f2a24', LINE: '#2a0c0a', HOT: '#ff4a3d', CHIP: '#000000bb' };
 const ROLL = FileSystem.documentDirectory + 'clearshot/';
 const DECADE = 190; // dial width of a 10x change
 const LOW = Math.log10(0.5), HIGH = 2, STEP = 0.05;
@@ -38,15 +40,17 @@ async function saveToPhotos(uri) {
 }
 
 function Btn({ title, on, ...rest }) {
+  const { c, s } = useContext(Look);
   return (
     <Pressable accessibilityRole="button" accessibilityLabel={title} accessibilityState={{ selected: !!on }} hitSlop={4}
       style={({ pressed }) => [s.btn, on && s.btnOn, pressed && { opacity: 0.6 }]} {...rest}>
-      <Text style={[s.btnText, on && { color: BG }]}>{title}</Text>
+      <Text style={[s.btnText, on && { color: c.BG }]}>{title}</Text>
     </Pressable>
   );
 }
 
 function Dial({ zoom, x, low, onZoom }) {
+  const { s } = useContext(Look);
   const start = useRef(0), live = useRef({});
   live.current = { zoom, low, onZoom };
   const pan = useRef(PanResponder.create({
@@ -75,6 +79,7 @@ function Dial({ zoom, x, low, onZoom }) {
 }
 
 function Roll({ shots, open, onClose, onDelete }) {
+  const { c, s } = useContext(Look);
   const [at, setAt] = useState(0), [before, setBefore] = useState(false);
   const shot = shots[Math.min(at, shots.length - 1)];
   useEffect(() => { if (open) { setAt(0); setBefore(false); } }, [open]);
@@ -95,7 +100,7 @@ function Roll({ shots, open, onClose, onDelete }) {
           initialNumToRender={8} windowSize={3} showsHorizontalScrollIndicator={false}
           renderItem={({ item, index }) => (
             <Pressable accessibilityLabel={`Photo ${index + 1}`} onPress={() => { setAt(index); setBefore(false); }}>
-              <Image source={{ uri: item.before }} style={[s.thumb, index === at && { borderColor: HOT }]} />
+              <Image source={{ uri: item.before }} style={[s.thumb, index === at && { borderColor: c.HOT }]} />
             </Pressable>)} />
       </SafeAreaView></SafeAreaProvider>
     </Modal>
@@ -115,6 +120,7 @@ export default function App() {
   const [facing, setFacing] = useState('back');
   const [torch, setTorch] = useState(false);
   const [far, setFar] = useState(false);
+  const [night, setNight] = useState('off');
   const [timer, setTimer] = useState(false);
   const [count, setCount] = useState(0);
   const [raw, setRaw] = useState(false);
@@ -123,6 +129,7 @@ export default function App() {
   const [open, setOpen] = useState(false);
   const [front, setFront] = useState(true);
 
+  const dark = night !== 'off', look = dark ? LOOKS.dark : LOOKS.day, { c, s } = look;
   const say = useCallback((t) => { setToast(t); clearTimeout(toastTimer.current); toastTimer.current = setTimeout(() => setToast(''), 2500); }, []);
   useEffect(() => {
     loadRoll().then(setShots);
@@ -165,20 +172,21 @@ export default function App() {
   const tele = info.lenses.filter((l) => l > 1);
   const stops = [...new Set([info.minZoom, 1, 2, ...tele, 10, 30, 100])].filter((v) => v >= info.minZoom).sort((a, b) => a - b);
   const box = area && (area.width * 4 / 3 <= area.height ? { width: area.width, height: area.width * 4 / 3 } : { width: area.height * 0.75, height: area.height });
-  const status = toast || (raw ? 'Before clean-up' : busy ? (shown >= 6 ? 'Hold still, picking the sharpest' : 'Finishing photo') : state === 'shaky' ? 'Hold a little steadier' : state === 'clean' ? 'Clean' : 'Cleaning');
+  const status = toast || (raw ? 'Before clean-up' : busy ? (dark ? 'Hold still, saving' : shown >= 6 ? 'Hold still, picking the sharpest' : 'Finishing photo') : state === 'shaky' ? 'Hold a little steadier' : state === 'lidar' ? 'LiDAR' : dark ? (state === 'clean' ? 'Night vision ready' : 'Gathering light') : state === 'clean' ? 'Clean' : 'Cleaning');
 
   return (
-    <SafeAreaProvider><StatusBar style="light" /><SafeAreaView style={s.fill}>
+    <Look.Provider value={look}><SafeAreaProvider><StatusBar style="light" hidden={dark} /><SafeAreaView style={s.fill}>
       <View style={s.top}><Text style={s.title}>Clearshot</Text>
         {info.torch && <Btn title="Light" on={torch} onPress={() => setTorch(!torch)} />}
-        {facing === 'back' && <Btn title="Far" on={far} onPress={() => { setFar(!far); say(far ? 'Far mode off' : 'Far mode: for buildings and views'); }} />}
+        <Btn title="Night" on={dark} onPress={() => { setNight(dark ? 'off' : 'colour'); setTorch(false); if (!dark) say('Night vision: hold still to gather light'); }} />
+        {facing === 'back' && !dark && <Btn title="Far" on={far} onPress={() => { setFar(!far); say(far ? 'Far mode off' : 'Far mode: for buildings and views'); }} />}
         <Btn title="Timer" on={timer} onPress={() => { setTimer(!timer); say(timer ? 'Timer off' : '3 second timer on'); }} />
-        <Btn title="Flip" onPress={() => { setTorch(false); setFar(false); setFacing(facing === 'back' ? 'front' : 'back'); }} />
+        <Btn title="Flip" onPress={() => { setTorch(false); setFar(false); if (night === 'lidar') setNight('colour'); setFacing(facing === 'back' ? 'front' : 'back'); }} />
       </View>
 
       <View style={s.stage} onLayout={(e) => setArea(e.nativeEvent.layout)}>
         {box && <View style={[s.frame, box]}>
-          <Camera ref={cam} style={StyleSheet.absoluteFill} facing={facing} torch={torch} distance={far} raw={raw} active={front && !open}
+          <Camera ref={cam} style={StyleSheet.absoluteFill} facing={facing} torch={torch} distance={far && !dark} night={night} raw={raw} active={front && !open}
             onReady={({ nativeEvent }) => { setInfo(nativeEvent); setProblem(''); }}
             onZoom={({ nativeEvent }) => place(nativeEvent.zoom)}
             onStatus={({ nativeEvent }) => setState(nativeEvent.state)}
@@ -193,19 +201,23 @@ export default function App() {
         </View>}
       </View>
 
+      {dark && <View style={s.modes}>
+        {[['colour', 'Colour'], ['green', 'Green'], ...(info.lidar && facing === 'back' ? [['lidar', 'LiDAR']] : [])].map(([k, t]) =>
+          <Btn key={k} title={t} on={night === k} onPress={() => { setNight(k); if (k === 'lidar') say('LiDAR sees shapes up to about 5 metres away'); }} />)}
+      </View>}
       <Text style={s.zoom}>{label(shown)}×</Text>
       <Dial zoom={zoom} x={x} low={info.minZoom} onZoom={go} />
       <View style={s.stops}>{stops.map((v) => {
         const on = Math.abs(v / shown - 1) < 0.03;
         return <Pressable key={v} accessibilityRole="button" accessibilityLabel={`${label(v)} times zoom`} style={s.stop} onPress={() => go(v, true)}>
-          <Text style={[s.stopText, on && { color: HOT }]}>{label(v)}×</Text></Pressable>;
+          <Text style={[s.stopText, on && { color: c.HOT }]}>{label(v)}×</Text></Pressable>;
       })}</View>
 
       <View style={[s.bar, { maxWidth: Math.min(width, 520) }]}>
         <View style={s.side}>
           <Pressable accessibilityRole="button" accessibilityLabel="Your photos" onPress={() => (shots.length ? setOpen(true) : say('No photos yet'))}>
             {shots[0] ? <Image source={{ uri: shots[0].before }} style={s.roll} /> : <View style={s.roll} />}
-            {!!busy && <ActivityIndicator color={INK} style={StyleSheet.absoluteFill} />}
+            {!!busy && <ActivityIndicator color={c.INK} style={StyleSheet.absoluteFill} />}
           </Pressable>
           <Btn title="Import" onPress={pickPhoto} />
         </View>
@@ -213,17 +225,17 @@ export default function App() {
           <View style={s.shutterIn} />
         </Pressable>
         <View style={[s.side, { justifyContent: 'flex-end' }]}>
-          <Pressable accessibilityRole="button" accessibilityLabel="Hold to see the picture before clean-up" onPressIn={() => setRaw(true)} onPressOut={() => setRaw(false)} style={[s.hold, raw && { backgroundColor: HOT, borderColor: HOT }]}>
-            <Text style={[s.btnText, raw && { color: BG }]}>Before</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="Hold to see the picture before clean-up" onPressIn={() => setRaw(true)} onPressOut={() => setRaw(false)} style={[s.hold, raw && { backgroundColor: c.HOT, borderColor: c.HOT }]}>
+            <Text style={[s.btnText, raw && { color: c.BG }]}>Before</Text>
           </Pressable>
         </View>
       </View>
       <Roll shots={shots} open={open} onClose={() => setOpen(false)} onDelete={remove} />
-    </SafeAreaView></SafeAreaProvider>
+    </SafeAreaView></SafeAreaProvider></Look.Provider>
   );
 }
 
-const s = StyleSheet.create({
+const make = ({ BG, INK, DIM, LINE, HOT, CHIP }) => StyleSheet.create({
   fill: { flex: 1, backgroundColor: BG },
   top: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, height: 50 },
   title: { color: INK, fontSize: 19, fontWeight: '700', flex: 1, paddingLeft: 4 },
@@ -232,12 +244,13 @@ const s = StyleSheet.create({
   btnText: { color: INK, fontSize: 15, fontWeight: '600' },
   stage: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   frame: { borderRadius: 14, overflow: 'hidden', backgroundColor: '#000' },
-  chip: { position: 'absolute', top: 12, alignSelf: 'center', backgroundColor: '#161315bb', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16, maxWidth: '90%' },
+  chip: { position: 'absolute', top: 12, alignSelf: 'center', backgroundColor: CHIP, paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16, maxWidth: '90%' },
   chipText: { color: INK, fontSize: 14, fontWeight: '600' },
   count: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center' },
   countText: { color: INK, fontSize: 120, fontWeight: '700' },
   problem: { ...StyleSheet.absoluteFillObject, backgroundColor: BG, alignItems: 'center', justifyContent: 'center', padding: 32, gap: 16 },
   problemText: { color: INK, fontSize: 17, textAlign: 'center' },
+  modes: { flexDirection: 'row', justifyContent: 'center', gap: 6, marginTop: 6 },
   zoom: { color: INK, fontSize: 24, fontWeight: '700', textAlign: 'center', marginTop: 8, fontVariant: ['tabular-nums'] },
   dial: { height: 44, overflow: 'hidden' },
   ticks: { position: 'absolute', left: '50%', top: 0, bottom: 0 },
@@ -258,3 +271,6 @@ const s = StyleSheet.create({
   strip: { flexGrow: 0, marginBottom: 12 },
   thumb: { width: 54, height: 54, borderRadius: 8, borderWidth: 2, borderColor: 'transparent' },
 });
+
+const LOOKS = { day: { c: DAY, s: make(DAY) }, dark: { c: DARK, s: make(DARK) } };
+const Look = createContext(LOOKS.day);
