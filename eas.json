@@ -8,10 +8,10 @@
       "distribution": "internal",
       "android": {
         "buildType": "apk",
-        "image": "latest"
+        "image": "sdk-54"
       },
       "ios": {
-        "image": "latest"
+        "image": "sdk-54"
       }
     },
     "simulator": {
@@ -22,10 +22,10 @@
     "production": {
       "autoIncrement": true,
       "ios": {
-        "image": "latest"
+        "image": "sdk-54"
       },
       "android": {
-        "image": "latest"
+        "image": "sdk-54"
       }
     }
   },
