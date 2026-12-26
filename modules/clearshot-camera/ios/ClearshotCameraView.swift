@@ -34,6 +34,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
   private var torch = false
   private var turnerStore: AnyObject?
   private var sizeStore = CMVideoDimensions(width: 0, height: 0)
+  private var blendSize = CMVideoDimensions(width: 0, height: 0)
   private var far = false
   private var quick = true
   private var night = "off"
@@ -53,6 +54,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
   private var waiting: Date?
   private var distance = false
   private var nightLook = 0
+  private var dim = false
   private var space = CGColorSpace(name: CGColorSpace.sRGB)!
 
   // Main thread
@@ -118,8 +120,13 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
 
   // MARK: Session
 
+  private var lidarCamera: AVCaptureDevice? {
+    guard #available(iOS 15.4, *) else { return nil }
+    return AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
+  }
+
   private func pick() -> AVCaptureDevice? {
-    if night == "lidar", let d = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) { return d }
+    if night == "lidar", let d = lidarCamera { return d }
     if facing == "front" { return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front) }
     for type in [AVCaptureDevice.DeviceType.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera] {
       if let d = AVCaptureDevice.default(type, for: .video, position: .back) { return d }
@@ -165,6 +172,8 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       let fits = sizes.filter { Int($0.width) * Int($0.height) <= 26_000_000 }
       if let best = (fits.isEmpty ? sizes : fits).max(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) {
         sizeStore = best
+        // Around 12MP is where the sensor gathers most light per pixel.
+        blendSize = sizes.filter { Int($0.width) * Int($0.height) >= 11_000_000 }.min(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) ?? best
         photoOutput.maxPhotoDimensions = sizes.max(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) ?? best
       }
     }
@@ -207,7 +216,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       }
       self.host.metal.colorspace = colors
       self.shownZoom = 1
-      self.onReady(["minZoom": Double(steps.first ?? 1), "lenses": steps.map { Double($0) }, "torch": hasTorch, "lidar": AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) != nil])
+      self.onReady(["minZoom": Double(steps.first ?? 1), "lenses": steps.map { Double($0) }, "torch": hasTorch, "lidar": self.lidarCamera != nil])
       self.onZoom(["zoom": 1.0])
     }
   }
@@ -399,13 +408,16 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
     let detail = Float(max(1, CGFloat(min(CVPixelBufferGetWidth(buffer), 1440)) / real))
     let drawn = cleaner?.process(buffer, hardware: hardware, digital: zoom * base / hardware, zoom: zoom, detail: detail, iso: d.iso, raw: raw, night: nightLook) ?? false
     if drawn { reveal() }
+    // Two thresholds, so it doesn't flicker on and off at the edge.
+    dim = nightLook == 0 && d.torchMode != .on && d.iso > (dim ? 500 : 800)
     if let limit = waiting, Date() >= limit || ((cleaner?.shake ?? 0) < 0.012 && (nightLook == 0 || (cleaner?.frames ?? 0) >= 24)) { release() }
     count += 1
     if distance && count % 40 == 0 { sessionQueue.async { self.matchShutterToLight() } }
     if count % 12 == 0, let c = cleaner {
       let goal = nightLook > 0 ? 32 : zoom >= 15 ? 28 : zoom >= 5 ? 14 : 4
+      let low = dim
       let state = zoom >= 5 && c.shake > 0.05 ? "shaky" : c.frames >= goal * 3 / 4 ? "clean" : "cleaning"
-      DispatchQueue.main.async { self.onStatus(["state": state]) }
+      DispatchQueue.main.async { self.onStatus(["state": state, "dim": low]) }
     }
   }
 
@@ -416,7 +428,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
     DispatchQueue.main.async { self.tick.impactOccurred() }
     videoQueue.async {
       guard self.waiting == nil else { self.fail("skip"); return }
-      self.waiting = Date().addingTimeInterval(self.nightLook > 0 ? 2.5 : self.zoom >= 6 && self.cleaner != nil ? 0.8 : 0)
+      self.waiting = Date().addingTimeInterval(self.nightLook > 0 ? 2.5 : (self.zoom >= 6 || self.dim) && self.cleaner != nil ? 0.8 : 0)
       if !self.shown { self.release() }
     }
   }
@@ -440,7 +452,8 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       }
       return
     }
-    sessionQueue.async { self.takePhotos(Burst(zoom: z, digital: digital, distance: far, count: z >= 6 ? 3 : 1), full: full) }
+    let blend = dim
+    sessionQueue.async { self.takePhotos(Burst(zoom: z, digital: digital, distance: far, blend: blend, count: blend ? 5 : z >= 6 ? 3 : 1), full: full && !blend) }
   }
 
   private func takePhotos(_ burst: Burst, full: Bool) {
@@ -452,7 +465,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       let settings = photoOutput.availablePhotoCodecTypes.contains(.hevc)
         ? AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc]) : AVCapturePhotoSettings()
       settings.photoQualityPrioritization = .quality
-      if #available(iOS 16.0, *) { settings.maxPhotoDimensions = full ? photoOutput.maxPhotoDimensions : usualSize }
+      if #available(iOS 16.0, *) { settings.maxPhotoDimensions = full ? photoOutput.maxPhotoDimensions : burst.blend ? blendSize : usualSize }
       pendingLock.lock()
       pending[settings.uniqueID] = burst
       pendingLock.unlock()
@@ -480,6 +493,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       autoreleasepool {
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return }
         let score = b.count > 1 ? Polish.crispness(image) : 1
+        if b.blend { b.frames.append((score, data)) }
         if score > b.score { b.score = score; b.best = data }
       }
     }
@@ -489,19 +503,30 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
     autoreleasepool {
       guard let data = burst.best, var image = CIImage(data: data, options: [.applyOrientationProperty: true]) else { fail("shot"); return }
       burst.best = nil
+      let single = image
       let colors = image.colorSpace
       var details = image.properties
       details[kCGImagePropertyOrientation as String] = 1
+      var merged = 1
+      if burst.blend, burst.frames.count > 1 {
+        let others = burst.frames.filter { $0.data != data }.map { $0.data }
+        (image, merged) = LowLight.merge(image, others)
+      }
+      burst.frames = []
+      var before = single
       if burst.digital > 1.01 {
         let e = image.extent, w = (e.width / burst.digital).rounded(), h = (e.height / burst.digital).rounded()
         let box = CGRect(x: (e.midX - w / 2).rounded(), y: (e.midY - h / 2).rounded(), width: w, height: h)
-        image = image.cropped(to: box).transformed(by: CGAffineTransform(translationX: -box.minX, y: -box.minY))
+        let move = CGAffineTransform(translationX: -box.minX, y: -box.minY)
+        image = image.cropped(to: box).transformed(by: move)
+        before = single.cropped(to: box).transformed(by: move)
       }
       let exif = details[kCGImagePropertyExifDictionary as String] as? [String: Any]
       let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? 100
-      let clean = Polish.clean(image, iso: iso, amount: burst.distance ? 0.7 : 0.5, zoom: Double(burst.zoom), distance: burst.distance).settingProperties(details)
+      let lifted = merged > 1 ? LowLight.lift(image) : image
+      let clean = Polish.clean(lifted, iso: iso / Double(merged), amount: burst.distance || burst.blend ? 0.7 : 0.5, zoom: Double(burst.zoom), distance: burst.distance).settingProperties(details)
       do {
-        let result = try Polish.write(clean: clean, before: image, zoom: Double(burst.zoom), space: colors)
+        let result = try Polish.write(clean: clean, before: before, zoom: Double(burst.zoom), space: colors)
         DispatchQueue.main.async { self.onPhoto(result) }
       } catch { fail("shot") }
     }
@@ -510,11 +535,12 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
 
 /// One press of the shutter. Only touched on the polish queue once shooting starts.
 final class Burst {
-  let zoom: CGFloat, digital: CGFloat, distance: Bool, count: Int
+  let zoom: CGFloat, digital: CGFloat, distance: Bool, blend: Bool, count: Int
+  var frames: [(score: Double, data: Data)] = []
   var done = 0
   var score = 0.0
   var best: Data?
-  init(zoom: CGFloat, digital: CGFloat, distance: Bool, count: Int) {
-    self.zoom = zoom; self.digital = digital; self.distance = distance; self.count = count
+  init(zoom: CGFloat, digital: CGFloat, distance: Bool, blend: Bool, count: Int) {
+    self.zoom = zoom; self.digital = digital; self.distance = distance; self.blend = blend; self.count = count
   }
 }

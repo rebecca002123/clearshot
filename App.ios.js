@@ -121,6 +121,7 @@ export default function App() {
   const [torch, setTorch] = useState(false);
   const [far, setFar] = useState(false);
   const [night, setNight] = useState('off');
+  const [dim, setDim] = useState(false);
   const [timer, setTimer] = useState(false);
   const [count, setCount] = useState(0);
   const [raw, setRaw] = useState(false);
@@ -172,7 +173,7 @@ export default function App() {
   const tele = info.lenses.filter((l) => l > 1);
   const stops = [...new Set([info.minZoom, 1, 2, ...tele, 10, 30, 100])].filter((v) => v >= info.minZoom).sort((a, b) => a - b);
   const box = area && (area.width * 4 / 3 <= area.height ? { width: area.width, height: area.width * 4 / 3 } : { width: area.height * 0.75, height: area.height });
-  const status = toast || (raw ? 'Before clean-up' : busy ? (dark ? 'Hold still, saving' : shown >= 6 ? 'Hold still, picking the sharpest' : 'Finishing photo') : state === 'shaky' ? 'Hold a little steadier' : state === 'lidar' ? 'LiDAR' : dark ? (state === 'clean' ? 'Night vision ready' : 'Gathering light') : state === 'clean' ? 'Clean' : 'Cleaning');
+  const status = toast || (raw ? 'Before clean-up' : busy ? (dark ? 'Hold still, saving' : dim ? 'Low light: hold still' : shown >= 6 ? 'Hold still, picking the sharpest' : 'Finishing photo') : state === 'shaky' ? 'Hold a little steadier' : state === 'lidar' ? 'LiDAR' : dark ? (state === 'clean' ? 'Night vision ready' : 'Gathering light') : dim ? 'Low light' : state === 'clean' ? 'Clean' : 'Cleaning');
 
   return (
     <Look.Provider value={look}><SafeAreaProvider><StatusBar style="light" hidden={dark} /><SafeAreaView style={s.fill}>
@@ -189,7 +190,7 @@ export default function App() {
           <Camera ref={cam} style={StyleSheet.absoluteFill} facing={facing} torch={torch} distance={far && !dark} night={night} raw={raw} active={front && !open}
             onReady={({ nativeEvent }) => { setInfo(nativeEvent); setProblem(''); }}
             onZoom={({ nativeEvent }) => place(nativeEvent.zoom)}
-            onStatus={({ nativeEvent }) => setState(nativeEvent.state)}
+            onStatus={({ nativeEvent }) => { setState(nativeEvent.state); setDim(!!nativeEvent.dim); }}
             onPhoto={({ nativeEvent }) => { setBusy((n) => Math.max(0, n - 1)); keep(nativeEvent); }}
             onFail={fail} />
           <View pointerEvents="none" style={s.chip} accessibilityLiveRegion="polite"><Text style={s.chipText}>{status}</Text></View>

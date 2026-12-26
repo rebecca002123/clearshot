@@ -10,7 +10,7 @@ Pod::Spec.new do |s|
   s.static_framework = true
   s.swift_version  = '5.9'
   s.dependency 'ExpoModulesCore'
-  s.frameworks     = 'AVFoundation', 'AVKit', 'Metal', 'CoreImage', 'CoreVideo'
+  s.frameworks     = 'AVFoundation', 'AVKit', 'Metal', 'CoreImage', 'CoreVideo', 'Vision'
   s.source_files   = '*.swift'
   s.resource_bundles = { 'ClearshotShaders' => ['Shaders.metal'] }
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES' }
