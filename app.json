@@ -1,0 +1,56 @@
+{
+  "expo": {
+    "name": "Clearshot",
+    "slug": "clearshot",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "icon": "./assets/icon.png",
+    "newArchEnabled": true,
+    "splash": {
+      "image": "./assets/splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#161315"
+    },
+    "ios": {
+      "bundleIdentifier": "com.rebecca002123.clearshot",
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "Clearshot uses the camera to show and take your photos.",
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "package": "com.rebecca002123.clearshot",
+      "permissions": [
+        "android.permission.CAMERA"
+      ],
+      "blockedPermissions": [
+        "android.permission.RECORD_AUDIO"
+      ],
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive.png",
+        "backgroundColor": "#161315"
+      }
+    },
+    "plugins": [
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Clearshot opens photos you choose so it can clean them.",
+          "savePhotosPermission": "Clearshot saves the photos you take to your library.",
+          "isAccessMediaLocationEnabled": false,
+          "granularPermissions": [
+            "photo"
+          ]
+        }
+      ]
+    ],
+    "owner": "style-bestie-ai",
+    "extra": {
+      "eas": {
+        "projectId": "c385ef0a-1c5d-4d76-8404-07678785bc9c"
+      }
+    }
+  }
+}
