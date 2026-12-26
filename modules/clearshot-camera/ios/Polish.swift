@@ -14,11 +14,11 @@ enum Polish {
     return url
   }
 
-  static func clean(_ image: CIImage, iso: Double, amount: Double) -> CIImage {
+  static func clean(_ image: CIImage, iso: Double, amount: Double, zoom: Double = 1) -> CIImage {
     let extent = image.extent
     var out = image
     let noise = max(0, min(1, log2(max(iso, 50) / 50) / 6))
-    if noise > 0.25 {
+    if noise > 0.25 && zoom < 8 {
       out = out.clampedToExtent().applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": 0.012 * noise, "inputSharpness": 0.4]).cropped(to: extent)
     }
     var toned = out
@@ -28,6 +28,11 @@ enum Polish {
     }
     out = toned.applyingFilter("CIMix", parameters: [kCIInputBackgroundImageKey: out, "inputAmount": amount])
     out = out.clampedToExtent().applyingFilter("CISharpenLuminance", parameters: [kCIInputSharpnessKey: 0.35, kCIInputRadiusKey: 1.4])
+    // Enlarged shots have wider texture, so they need a wider sharpen to bring it out.
+    let far = max(0, min(1, (zoom - 8) / 20))
+    if far > 0 {
+      out = out.cropped(to: extent).clampedToExtent().applyingFilter("CIUnsharpMask", parameters: [kCIInputRadiusKey: 2 + 5 * far, kCIInputIntensityKey: 0.65 * far])
+    }
     return out.cropped(to: extent)
   }
 

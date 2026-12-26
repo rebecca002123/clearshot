@@ -42,7 +42,6 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
   private var target: CGFloat = 1
   private var hardware: CGFloat = 1
   private var raw = false
-  private var space = CGColorSpace(name: CGColorSpace.sRGB)!
   private var count = 0
   private var shown = false
 
@@ -179,7 +178,6 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       self.lenses = steps
       self.maxHardware = limit
       self.zoom = 1; self.target = 1; self.hardware = unit
-      self.space = colors
       self.cleaner?.reset()
     }
     if wantsRunning && !session.isRunning { session.startRunning() }
@@ -306,12 +304,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
     }
     videoQueue.async {
       let z = self.zoom, digital = self.zoom * self.base / self.hardware
-      // Far zoom: the stacked view holds more real detail than a single photo.
-      if z >= 25, let c = self.cleaner, c.frames > 6, let shot = c.snapshot(space: self.space) {
-        let colors = self.space
-        Polish.queue.async { self.finish(clean: CIImage(cgImage: shot.clean), before: CIImage(cgImage: shot.before), zoom: z, space: colors) }
-        return
-      }
+      // Always a real photo: video frames are smoothed by iOS and lose fine texture.
       self.sessionQueue.async { self.takePhoto(zoom: z, digital: digital) }
     }
   }
@@ -345,7 +338,7 @@ public final class ClearshotCameraView: ExpoView, AVCaptureVideoDataOutputSample
       }
       let exif = details[kCGImagePropertyExifDictionary as String] as? [String: Any]
       let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? 100
-      let clean = Polish.clean(image, iso: iso, amount: 0.5).settingProperties(details)
+      let clean = Polish.clean(image, iso: iso, amount: 0.5, zoom: Double(info.zoom)).settingProperties(details)
       self.finish(clean: clean, before: image, zoom: info.zoom, space: colors)
     }
   }

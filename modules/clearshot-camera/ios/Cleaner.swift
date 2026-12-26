@@ -31,9 +31,6 @@ final class Cleaner {
 
   private(set) var frames = 0
   private(set) var shake: Float = 0
-  private var lastFinish: [SIMD4<Float>] = []
-  private var lastRaw: [SIMD4<Float>] = []
-  private var lastBuffer: CVPixelBuffer?
 
   init?(layer: CAMetalLayer) {
     guard let device = MTLCreateSystemDefaultDevice(), let commands = device.makeCommandQueue(),
@@ -227,42 +224,14 @@ final class Cleaner {
 
     let noise = max(0.12, min(1, log2(max(iso, 50) / 50) / 6))
     let far = Float(min(1, max(0, (zoom - 5) / 25)))
-    lastFinish = [SIMD4<Float>(max(1.3, min(9, detail * 1.4)), 0.4 + noise * 0.8 + far * 0.5, 0.7 + far * 1.2, 1.06), SIMD4<Float>(look.lo, look.hi, look.gamma, 0)]
-    lastRaw = values
-    lastBuffer = buffer
+    let finish = [SIMD4<Float>(max(1.3, min(3.5, detail * 1.2)), 0.12 + noise * 0.3, 0.6 + far * 0.5, 1.06), SIMD4<Float>(look.lo, look.hi, look.gamma, 0)]
 
     let gate = inflight
     command.addCompletedHandler { _ in withExtendedLifetime((ly, lc, buffer)) { _ = gate.signal() } }
     guard let drawable = layer?.nextDrawable() else { command.commit(); return false }
-    if raw { draw(command, rawPipe, to: drawable.texture, [y, c], values) } else { draw(command, finishPipe, to: drawable.texture, [history[current]], lastFinish) }
+    if raw { draw(command, rawPipe, to: drawable.texture, [y, c], values) } else { draw(command, finishPipe, to: drawable.texture, [history[current]], finish) }
     command.present(drawable)
     command.commit()
     return true
-  }
-
-  /// The cleaned view exactly as shown, and the uncleaned frame.
-  func snapshot(space: CGColorSpace) -> (clean: CGImage, before: CGImage)? {
-    guard let buffer = lastBuffer, let ly = texture(buffer, 0, .r8Unorm), let lc = texture(buffer, 1, .rg8Unorm),
-          let y = CVMetalTextureGetTexture(ly), let c = CVMetalTextureGetTexture(lc), let command = commands.makeCommandBuffer() else { return nil }
-    let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
-    d.usage = [.renderTarget, .shaderRead]
-    d.storageMode = .shared
-    guard let a = device.makeTexture(descriptor: d), let b = device.makeTexture(descriptor: d) else { return nil }
-    draw(command, finishPipe, to: a, [history[current]], lastFinish)
-    draw(command, rawPipe, to: b, [y, c], lastRaw)
-    command.commit()
-    command.waitUntilCompleted()
-    guard let clean = image(a, space), let before = image(b, space) else { return nil }
-    return (clean, before)
-  }
-
-  private func image(_ t: MTLTexture, _ space: CGColorSpace) -> CGImage? {
-    let row = t.width * 4
-    var data = Data(count: row * t.height)
-    data.withUnsafeMutableBytes { t.getBytes($0.baseAddress!, bytesPerRow: row, from: MTLRegionMake2D(0, 0, t.width, t.height), mipmapLevel: 0) }
-    guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-    let info = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
-    return CGImage(width: t.width, height: t.height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: space,
-                   bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
   }
 }
